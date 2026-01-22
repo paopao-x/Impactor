@@ -80,7 +80,7 @@ jobs:
           name: ${{ env.BINARY_NAME }}-windows
           path: dist/*.exe
 
-  package-windows:
+  build-windows-installer:
     runs-on: windows-latest
     needs: [build-windows]
     steps:
