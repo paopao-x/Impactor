@@ -74,6 +74,19 @@ That's the entire gist of how this works! Of course its very short and brief, ho
 
 Set `PLUME_ANISETTE_V3_URL` to use a custom remote anisette v3 server instead of the built-in default.
 
+### Required App Groups preflight
+
+`plumesign sign --required-app-groups <JSON_FILE>` accepts a JSON object mapping
+final Bundle IDs to exact App Group identifiers. Before signing, `plumesign`
+verifies that the profile for each exact Bundle ID is valid and contains every
+requested group. Targets listed in the file are read-only in the developer
+portal: no App ID creation, capability change, or App Group creation/assignment
+happens for them. With `--udid` and without `--register-and-install`, each
+profile must also cover the device (or provision all devices).
+`--provision` is repeatable for imported per-target profiles.
+See [docs/required-app-groups.md](../docs/required-app-groups.md)
+for the contract, validation rules, and imported-profile behavior.
+
 ### Pairing File
 
 Impactor also allows the user to generate a pairing file for applications to talk directly to the device remotely. This pairing file is device specific and will become invalid if you ever re-trust/update/reset.

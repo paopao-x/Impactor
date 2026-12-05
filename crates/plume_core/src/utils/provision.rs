@@ -12,6 +12,8 @@ pub struct MobileProvision {
     pub data: Vec<u8>,
     entitlements: Dictionary,
     expiration_date: Date,
+    provisions_all_devices: bool,
+    provisioned_devices: Vec<String>,
 }
 
 impl MobileProvision {
@@ -23,12 +25,15 @@ impl MobileProvision {
     }
 
     pub fn load_with_bytes(data: Vec<u8>) -> Result<Self, Error> {
-        let (entitlements, expiration_date) = Self::extract_entitlements_from_prov(&data)?;
+        let (entitlements, expiration_date, provisions_all_devices, provisioned_devices) =
+            Self::extract_profile_data(&data)?;
 
         Ok(Self {
             data,
             entitlements,
             expiration_date,
+            provisions_all_devices,
+            provisioned_devices,
         })
     }
 
@@ -67,6 +72,25 @@ impl MobileProvision {
         &self.expiration_date
     }
 
+    /// Enterprise profiles list no devices and cover every device.
+    pub fn provisions_all_devices(&self) -> bool {
+        self.provisions_all_devices
+    }
+
+    /// Device UDIDs listed in the profile, normalized to upper case.
+    pub fn provisioned_devices(&self) -> &[String] {
+        &self.provisioned_devices
+    }
+
+    /// Whether this profile authorizes installation on `udid`.
+    pub fn covers_device(&self, udid: &str) -> bool {
+        self.provisions_all_devices
+            || self
+                .provisioned_devices
+                .iter()
+                .any(|device| device.eq_ignore_ascii_case(udid))
+    }
+
     pub fn entitlements_as_bytes(&self) -> Result<Vec<u8>, Error> {
         let mut buf = Vec::new();
         Value::Dictionary(self.entitlements.clone()).to_writer_xml(&mut buf)?;
@@ -85,7 +109,7 @@ impl MobileProvision {
         Some(bundle_id)
     }
 
-    fn extract_entitlements_from_prov(data: &[u8]) -> Result<(Dictionary, Date), Error> {
+    fn extract_profile_data(data: &[u8]) -> Result<(Dictionary, Date, bool, Vec<String>), Error> {
         let start = data
             .windows(6)
             .position(|w| w == b"<plist")
@@ -97,22 +121,40 @@ impl MobileProvision {
             + 8;
         let plist_data = &data[start..end];
         let plist = plist::Value::from_reader_xml(plist_data)?;
+        let plist_dict = plist.as_dictionary();
 
-        let expiration_date = plist
-            .as_dictionary()
+        let expiration_date = plist_dict
             .and_then(|d| d.get("ExpirationDate"))
             .and_then(|v| v.as_date());
 
-        let entitlements = plist
-            .as_dictionary()
+        let entitlements = plist_dict
             .and_then(|d| d.get("Entitlements"))
             .and_then(|v| v.as_dictionary())
             .cloned()
             .ok_or(Error::ProvisioningEntitlementsUnknown);
 
+        let provisions_all_devices = plist_dict
+            .and_then(|d| d.get("ProvisionsAllDevices"))
+            .and_then(|v| v.as_boolean())
+            .unwrap_or(false);
+
+        let provisioned_devices = plist_dict
+            .and_then(|d| d.get("ProvisionedDevices"))
+            .and_then(|v| v.as_array())
+            .map(|devices| {
+                devices
+                    .iter()
+                    .filter_map(|v| v.as_string())
+                    .map(str::to_uppercase)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok((
             entitlements?,
             expiration_date.ok_or(Error::ProvisioningEntitlementsUnknown)?,
+            provisions_all_devices,
+            provisioned_devices,
         ))
     }
 }

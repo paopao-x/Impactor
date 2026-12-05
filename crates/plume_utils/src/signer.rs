@@ -2,6 +2,7 @@
 use futures::future::try_join_all;
 use plist::Value;
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::fs;
 
 use plume_core::{
@@ -24,6 +25,34 @@ impl Signer {
             options,
             provisioning_files: Vec::new(),
         }
+    }
+
+    /// Final bundle identifiers that will receive a provisioning profile.
+    fn entitlement_bundle_ids(bundle: &Bundle) -> Result<Vec<String>, Error> {
+        let mut ids = bundle
+            .collect_bundles_sorted()?
+            .into_iter()
+            .filter(|b| b.bundle_type().should_have_entitlements())
+            .filter_map(|b| b.get_bundle_identifier())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn validate_required_app_groups(&self, bundle: &Bundle) -> Result<(), Error> {
+        let Some(required) = self.options.required_app_groups.as_ref() else {
+            return Ok(());
+        };
+
+        crate::validate_targets(required, &Self::entitlement_bundle_ids(bundle)?)?;
+        crate::validate_profiles(
+            required,
+            &self.provisioning_files,
+            SystemTime::now(),
+            self.options.strict_device_udid.as_deref(),
+        )?;
+        Ok(())
     }
 
     pub async fn modify_bundle(
@@ -240,6 +269,13 @@ impl Signer {
             .collect::<Vec<_>>();
         let signer_settings = &self.options;
 
+        if let Some(required) = signer_settings.required_app_groups.as_ref() {
+            // Fail before creating App IDs or downloading profiles when the
+            // requested final bundle IDs are not what this package contains.
+            crate::validate_targets(required, &Self::entitlement_bundle_ids(bundle)?)?;
+        }
+        let required_app_groups = signer_settings.required_app_groups.clone();
+
         let bundle_arc = Arc::new(bundle.clone());
         let session_arc = Arc::new(session);
         let team_id_arc = Arc::new(team_id.clone());
@@ -250,6 +286,7 @@ impl Signer {
             let session = session_arc.clone();
             let team_id = team_id_arc.clone();
             let signer_settings = signer_settings.clone();
+            let required_app_groups = required_app_groups.clone();
 
             if signer_settings.embedding.single_profile
                 && sub_bundle.bundle_dir() != bundle.bundle_dir()
@@ -276,20 +313,59 @@ impl Signer {
 
                 let name = sub_bundle.get_bundle_name().unwrap_or_else(|| id.clone());
 
-                session.qh_ensure_app_id(&team_id, &name, &id).await?;
+                let required_groups = required_app_groups
+                    .as_ref()
+                    .and_then(|required| required.get(&id))
+                    .cloned();
 
-                let app_id_id = session
-                    .qh_get_app_id(&team_id, &id)
-                    .await?
-                    .ok_or_else(|| Error::Other("Failed to get ensured app ID.".into()))?;
+                let app_id_id = if let Some(required_groups) = required_groups.as_ref() {
+                    // Strict target: read the existing App ID and profile
+                    // without creating an App ID or changing capabilities.
+                    session.qh_get_app_id(&team_id, &id).await?.ok_or_else(|| {
+                        let groups = if required_groups.is_empty() {
+                            "no App Groups are required".to_string()
+                        } else {
+                            format!("required App Groups: {}", required_groups.join(", "))
+                        };
+                        Error::Other(format!(
+                            "App ID {id} does not exist for this team; create it in the Apple Developer portal ({groups}) and retry. --required-app-groups never creates or modifies App IDs."
+                        ))
+                    })?
+                } else {
+                    session.qh_ensure_app_id(&team_id, &name, &id).await?;
 
-                if let Some(e) = macho.entitlements().as_ref() {
-                    session
-                        .v1_request_capabilities_for_entitlements(&team_id, &id, e)
-                        .await?;
-                }
+                    let app_id_id = session
+                        .qh_get_app_id(&team_id, &id)
+                        .await?
+                        .ok_or_else(|| Error::Other("Failed to get ensured app ID.".into()))?;
 
-                if let Some(app_groups) = macho.app_groups_for_entitlements() {
+                    if let Some(e) = macho.entitlements().as_ref() {
+                        session
+                            .v1_request_capabilities_for_entitlements(&team_id, &id, e)
+                            .await?;
+                    }
+
+                    app_id_id
+                };
+
+                if let Some(required_groups) = required_groups {
+                    // Strict target: never create, rename, suffix, or assign
+                    // App Groups. The profile Apple returns is validated below.
+                    if !is_refresh
+                        && (signer_settings.app == SignerApp::SideStore
+                            || signer_settings.app == SignerApp::AltStore)
+                    {
+                        bundle.set_info_plist_key(
+                            "ALTAppGroups",
+                            Value::Array(
+                                required_groups
+                                    .iter()
+                                    .map(|group| Value::String(group.clone()))
+                                    .collect(),
+                            ),
+                        )?;
+                    }
+                } else if let Some(app_groups) = macho.app_groups_for_entitlements() {
                     let mut app_group_ids: Vec<String> = Vec::new();
 
                     for group in &app_groups {
@@ -353,6 +429,14 @@ impl Signer {
         });
 
         let provisionings: Vec<MobileProvision> = try_join_all(futures).await?;
+        if let Some(required) = self.options.required_app_groups.as_ref() {
+            crate::validate_profiles(
+                required,
+                &provisionings,
+                SystemTime::now(),
+                signer_settings.strict_device_udid.as_deref(),
+            )?;
+        }
         self.provisioning_files = provisionings;
 
         Ok(())
@@ -362,6 +446,11 @@ impl Signer {
         if self.options.mode == SignerMode::None {
             return Ok(());
         }
+
+        // Check every requested target and profile before the first codesign
+        // call. This covers imported `--provision` profiles as well as the
+        // profile set downloaded during an Apple ID signature.
+        self.validate_required_app_groups(bundle)?;
 
         let bundles = bundle.collect_bundles_sorted()?;
 
@@ -413,26 +502,74 @@ impl Signer {
             && bundle.bundle_type().should_have_entitlements()
             && !provisioning_files.is_empty()
         {
+            let bundle_identifier = bundle.get_bundle_identifier();
+            let strict_target = self
+                .options
+                .required_app_groups
+                .as_ref()
+                .is_some_and(|required| {
+                    bundle_identifier
+                        .as_ref()
+                        .is_some_and(|bundle_id| required.contains_key(bundle_id))
+                });
+
             let mut matched_prov = None;
 
             for prov in provisioning_files {
                 if let (Some(bundle_id), Some(team_id)) =
-                    (bundle.get_bundle_identifier(), prov.bundle_id())
+                    (bundle_identifier.as_ref(), prov.bundle_id())
                 {
-                    if team_id == bundle_id {
+                    if team_id == *bundle_id {
                         matched_prov = Some(prov);
                         break;
                     }
                 }
             }
 
-            if let Some(prov) = matched_prov.or_else(|| provisioning_files.first()) {
+            if strict_target && matched_prov.is_none() {
+                return Err(crate::RequiredAppGroupsError::Profiles(format!(
+                    "{}: no provisioning profile found for this exact Bundle ID",
+                    bundle_identifier.as_deref().unwrap_or("<unknown>")
+                ))
+                .into());
+            }
+
+            let selected_prov = if strict_target {
+                matched_prov
+            } else {
+                matched_prov.or_else(|| provisioning_files.first())
+            };
+
+            if let Some(prov) = selected_prov {
                 let mut prov = prov.clone();
 
                 if let Some(bundle_executable) = bundle.get_executable() {
                     if let Some(bundle_id) = bundle.get_bundle_identifier() {
                         let binary_path = bundle.bundle_dir().join(bundle_executable);
                         prov.merge_entitlements(binary_path, &bundle_id).ok();
+                    }
+                }
+
+                // The profile was valid before the merge; guard the actual
+                // entitlements that will be embedded in the signature too.
+                if let Some(required_groups) =
+                    self.options
+                        .required_app_groups
+                        .as_ref()
+                        .and_then(|required| {
+                            bundle_identifier
+                                .as_ref()
+                                .and_then(|bundle_id| required.get(bundle_id))
+                        })
+                {
+                    let missing = crate::missing_app_groups(&prov, required_groups);
+                    if !missing.is_empty() {
+                        return Err(crate::RequiredAppGroupsError::Profiles(format!(
+                            "{}: final entitlements are missing required App Group(s): {}",
+                            bundle_identifier.as_deref().unwrap_or("<unknown>"),
+                            missing.join(", ")
+                        ))
+                        .into());
                     }
                 }
 

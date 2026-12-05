@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use crate::RequiredAppGroups;
+
 /// Settings for the signer process.
 #[derive(Clone, Debug)]
 pub struct SignerOptions {
@@ -26,6 +28,17 @@ pub struct SignerOptions {
     pub app: SignerApp,
     /// Apply autorefresh
     pub refresh: bool,
+    /// Exact App Group requirements keyed by final bundle identifier.
+    ///
+    /// When set, the signer validates these targets against the profiles Apple
+    /// returns (or the imported profiles) before signing and does not create or
+    /// assign App Groups in the developer portal for those targets.
+    pub required_app_groups: Option<RequiredAppGroups>,
+    /// Device UDID that every strict target's profile must cover.
+    ///
+    /// Used only when `required_app_groups` is set and callers do not register
+    /// the device through the Apple ID flow.
+    pub strict_device_udid: Option<String>,
 }
 
 impl Default for SignerOptions {
@@ -43,6 +56,8 @@ impl Default for SignerOptions {
             tweaks: None,
             app: SignerApp::Default,
             refresh: false,
+            required_app_groups: None,
+            strict_device_udid: None,
         }
     }
 }

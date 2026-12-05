@@ -5681,6 +5681,7 @@ dependencies = [
  "plist",
  "plume_core",
  "plume_store",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "uuid",

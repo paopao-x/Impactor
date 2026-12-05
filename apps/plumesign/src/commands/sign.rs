@@ -26,9 +26,12 @@ pub struct SignArgs {
     /// Use Apple ID credentials for signing
     #[arg(long = "apple-id")]
     pub apple_id: bool,
-    /// Provisioning profile files to embed
-    #[arg(long = "provision", value_name = "PROVISION")]
-    pub provisioning_files: Option<PathBuf>,
+    /// JSON file mapping final bundle IDs to exact required App Group names
+    #[arg(long = "required-app-groups", value_name = "JSON")]
+    pub required_app_groups: Option<PathBuf>,
+    /// Provisioning profile files to embed (repeat for multiple exact bundle IDs)
+    #[arg(long = "provision", value_name = "PROVISION", num_args = 1..)]
+    pub provisioning_files: Option<Vec<PathBuf>>,
     /// Custom bundle identifier to set
     #[arg(long = "custom-identifier", value_name = "BUNDLE_ID")]
     pub bundle_identifier: Option<String>,
@@ -44,7 +47,7 @@ pub struct SignArgs {
     /// Register device and install after signing
     #[arg(long)]
     pub register_and_install: bool,
-    /// Device UDID to register and install to (will prompt if not provided)
+    /// Device UDID to register/install, or require profile coverage for strict signing
     #[arg(long, value_name = "UDID")]
     pub udid: Option<String>,
     /// Output path for signed .ipa (only for .ipa input)
@@ -56,6 +59,18 @@ pub struct SignArgs {
     pub mac: bool,
 }
 
+fn strict_device_udid(
+    required_app_groups: bool,
+    register_and_install: bool,
+    udid: Option<&str>,
+) -> Option<String> {
+    if required_app_groups && !register_and_install {
+        udid.map(str::to_owned)
+    } else {
+        None
+    }
+}
+
 pub async fn execute(args: SignArgs) -> Result<()> {
     if !args.package.is_dir() && !args.apple_id && args.output.is_none() {
         return Err(anyhow::anyhow!(
@@ -63,11 +78,38 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         ));
     }
 
+    let required_app_groups = args
+        .required_app_groups
+        .as_deref()
+        .map(plume_utils::load_required_app_groups)
+        .transpose()?;
+
+    if required_app_groups.is_some() {
+        if args.pem_files.is_none() && !args.apple_id {
+            return Err(anyhow::anyhow!(
+                "--required-app-groups requires --apple-id or --pem with --provision"
+            ));
+        }
+        if args.pem_files.is_some() && args.provisioning_files.is_none() {
+            return Err(anyhow::anyhow!(
+                "--required-app-groups requires --provision when using --pem"
+            ));
+        }
+    }
+
+    let strict_device_udid = strict_device_udid(
+        required_app_groups.is_some(),
+        args.register_and_install,
+        args.udid.as_deref(),
+    );
+
     let mut options = SignerOptions {
         custom_identifier: args.bundle_identifier,
         custom_name: args.name,
         custom_version: args.version,
         tweaks: args.tweaks,
+        required_app_groups,
+        strict_device_udid,
         ..Default::default()
     };
 
@@ -113,9 +155,11 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         (Signer::new(None, options), None)
     };
 
-    if let Some(provision_path) = args.provisioning_files {
-        let prov = MobileProvision::load_with_path(&provision_path)?;
-        signer.provisioning_files.push(prov.clone());
+    if let Some(provision_paths) = args.provisioning_files {
+        for provision_path in provision_paths {
+            let prov = MobileProvision::load_with_path(&provision_path)?;
+            signer.provisioning_files.push(prov);
+        }
     }
 
     let device = if args.register_and_install {
@@ -214,4 +258,23 @@ pub async fn execute(args: SignArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict_device_udid;
+
+    #[test]
+    fn udid_is_propagated_only_for_strict_sign_install() {
+        assert_eq!(
+            strict_device_udid(true, false, Some("00008140-AAAA")).as_deref(),
+            Some("00008140-AAAA")
+        );
+        assert_eq!(
+            strict_device_udid(false, false, Some("00008140-AAAA")),
+            None
+        );
+        assert_eq!(strict_device_udid(true, true, Some("00008140-AAAA")), None);
+        assert_eq!(strict_device_udid(true, false, None), None);
+    }
 }

@@ -3,6 +3,7 @@ mod cgbi;
 mod device;
 mod options;
 mod package;
+mod required_app_groups;
 mod signer;
 mod tweak;
 
@@ -20,6 +21,10 @@ pub use options::{
     SignerOptions,     // Main
 };
 pub use package::Package; // Package helper
+pub use required_app_groups::{
+    RequiredAppGroups, RequiredAppGroupsError, app_groups_in_profile, load_required_app_groups,
+    missing_app_groups, parse_required_app_groups_json, validate_profiles, validate_targets,
+};
 pub use signer::Signer; // Signer
 pub use tweak::Tweak; // Tweak helper
 
@@ -49,6 +54,8 @@ pub enum Error {
     Plist(#[from] plist::Error),
     #[error("Core error: {0}")]
     Core(#[from] plume_core::Error),
+    #[error("{0}")]
+    RequiredAppGroups(#[from] RequiredAppGroupsError),
     #[error("Idevice error: {0}")]
     Idevice(#[from] idevice::IdeviceError),
     #[error("Codesign error: {0}")]
