@@ -32,6 +32,10 @@ pub struct SignArgs {
     /// Provisioning profile files to embed (repeat for multiple exact bundle IDs)
     #[arg(long = "provision", value_name = "PROVISION", num_args = 1..)]
     pub provisioning_files: Option<Vec<PathBuf>>,
+    /// Create and assign App Groups exactly as the bundle names them (no team
+    /// suffix); used when registering a missing App ID automatically
+    #[arg(long = "exact-app-groups")]
+    pub exact_app_groups: bool,
     /// Custom bundle identifier to set
     #[arg(long = "custom-identifier", value_name = "BUNDLE_ID")]
     pub bundle_identifier: Option<String>,
@@ -110,6 +114,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         tweaks: args.tweaks,
         required_app_groups,
         strict_device_udid,
+        exact_app_groups: args.exact_app_groups,
         ..Default::default()
     };
 

@@ -39,6 +39,9 @@ pub struct SignerOptions {
     /// Used only when `required_app_groups` is set and callers do not register
     /// the device through the Apple ID flow.
     pub strict_device_udid: Option<String>,
+    /// Create/assign App Groups exactly as the bundle entitles them, without
+    /// the free-account `.<team id>` suffix and without adding a default group.
+    pub exact_app_groups: bool,
 }
 
 impl Default for SignerOptions {
@@ -58,6 +61,7 @@ impl Default for SignerOptions {
             refresh: false,
             required_app_groups: None,
             strict_device_udid: None,
+            exact_app_groups: false,
         }
     }
 }

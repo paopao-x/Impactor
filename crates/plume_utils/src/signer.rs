@@ -367,28 +367,31 @@ impl Signer {
                     }
                 } else if let Some(app_groups) = macho.app_groups_for_entitlements() {
                     let mut app_group_ids: Vec<String> = Vec::new();
+                    let exact = signer_settings.exact_app_groups;
 
                     for group in &app_groups {
                         if !group.starts_with("group.") {
                             continue;
                         }
-                        let mut group_name = format!("{group}.{team_id}");
-
-                        if is_refresh {
-                            group_name = group.clone();
-                        }
+                        let group_name = if exact || is_refresh {
+                            group.clone()
+                        } else {
+                            format!("{group}.{team_id}")
+                        };
                         let group_id = session
                             .qh_ensure_app_group(&team_id, &group_name, &group_name)
                             .await?;
                         app_group_ids.push(group_id.application_group);
                     }
 
-                    let default_group = format!("group.{}.{}", id, team_id);
-                    if !app_group_ids.contains(&default_group) {
-                        let default_group_id = session
-                            .qh_ensure_app_group(&team_id, &default_group, &default_group)
-                            .await?;
-                        app_group_ids.push(default_group_id.application_group);
+                    if !exact {
+                        let default_group = format!("group.{}.{}", id, team_id);
+                        if !app_group_ids.contains(&default_group) {
+                            let default_group_id = session
+                                .qh_ensure_app_group(&team_id, &default_group, &default_group)
+                                .await?;
+                            app_group_ids.push(default_group_id.application_group);
+                        }
                     }
 
                     if !is_refresh {
