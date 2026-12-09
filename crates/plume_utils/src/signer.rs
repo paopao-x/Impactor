@@ -1,6 +1,6 @@
 // TODO: move to plist macro
 use futures::future::try_join_all;
-use plist::Value;
+use plist::{Dictionary, Value};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::fs;
@@ -318,6 +318,7 @@ impl Signer {
                     .and_then(|required| required.get(&id))
                     .cloned();
 
+                let mut registered_groups = false;
                 let app_id_id = if let Some(required_groups) = required_groups.as_ref() {
                     // Strict target: read the existing App ID and profile
                     // without creating an App ID or changing capabilities.
@@ -339,7 +340,44 @@ impl Signer {
                         .await?
                         .ok_or_else(|| Error::Other("Failed to get ensured app ID.".into()))?;
 
-                    if let Some(e) = macho.entitlements().as_ref() {
+                    // Unsigned builds carry no Mach-O entitlements, so an
+                    // explicit registration list drives App ID capabilities
+                    // and App Group creation/assignment instead.
+                    let register_groups = signer_settings
+                        .register_app_groups
+                        .as_ref()
+                        .and_then(|map| map.get(&id))
+                        .cloned();
+                    registered_groups = register_groups.is_some();
+                    if let Some(groups) = register_groups.as_ref() {
+                        if !groups.is_empty() {
+                            let mut entitlements = Dictionary::new();
+                            entitlements.insert(
+                                "com.apple.security.application-groups".to_owned(),
+                                Value::Array(
+                                    groups.iter().map(|group| Value::String(group.clone())).collect(),
+                                ),
+                            );
+                            session
+                                .v1_request_capabilities_for_entitlements(&team_id, &id, &entitlements)
+                                .await?;
+                            let mut group_ids = Vec::new();
+                            for group in groups {
+                                if !group.starts_with("group.") {
+                                    continue;
+                                }
+                                let group_id = session
+                                    .qh_ensure_app_group(&team_id, group, group)
+                                    .await?;
+                                group_ids.push(group_id.application_group);
+                            }
+                            if !group_ids.is_empty() {
+                                session
+                                    .qh_assign_app_group(&team_id, &app_id_id.app_id_id, &group_ids)
+                                    .await?;
+                            }
+                        }
+                    } else if let Some(e) = macho.entitlements().as_ref() {
                         session
                             .v1_request_capabilities_for_entitlements(&team_id, &id, e)
                             .await?;
@@ -365,7 +403,10 @@ impl Signer {
                             ),
                         )?;
                     }
-                } else if let Some(app_groups) = macho.app_groups_for_entitlements() {
+                } else if let Some(app_groups) = macho
+                    .app_groups_for_entitlements()
+                    .filter(|_| !registered_groups)
+                {
                     let mut app_group_ids: Vec<String> = Vec::new();
                     let exact = signer_settings.exact_app_groups;
 

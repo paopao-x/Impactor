@@ -42,6 +42,11 @@ pub struct SignerOptions {
     /// Create/assign App Groups exactly as the bundle entitles them, without
     /// the free-account `.<team id>` suffix and without adding a default group.
     pub exact_app_groups: bool,
+    /// App Groups to register for the given final bundle IDs before signing:
+    /// the App ID is created, the APP_GROUPS capability enabled, and the
+    /// groups created and assigned verbatim. Used when an unsigned build has
+    /// no Mach-O entitlements for the signer to read.
+    pub register_app_groups: Option<RequiredAppGroups>,
 }
 
 impl Default for SignerOptions {
@@ -62,6 +67,7 @@ impl Default for SignerOptions {
             required_app_groups: None,
             strict_device_udid: None,
             exact_app_groups: false,
+            register_app_groups: None,
         }
     }
 }

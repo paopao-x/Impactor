@@ -36,6 +36,10 @@ pub struct SignArgs {
     /// suffix); used when registering a missing App ID automatically
     #[arg(long = "exact-app-groups")]
     pub exact_app_groups: bool,
+    /// JSON file mapping bundle IDs to App Groups to register (create App ID,
+    /// enable the capability, create and assign the groups) before signing
+    #[arg(long = "register-app-groups", value_name = "JSON")]
+    pub register_app_groups: Option<PathBuf>,
     /// Custom bundle identifier to set
     #[arg(long = "custom-identifier", value_name = "BUNDLE_ID")]
     pub bundle_identifier: Option<String>,
@@ -87,6 +91,16 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         .as_deref()
         .map(plume_utils::load_required_app_groups)
         .transpose()?;
+    let register_app_groups = args
+        .register_app_groups
+        .as_deref()
+        .map(plume_utils::load_required_app_groups)
+        .transpose()?;
+    if register_app_groups.is_some() && args.pem_files.is_some() {
+        return Err(anyhow::anyhow!(
+            "--register-app-groups is only supported with --apple-id"
+        ));
+    }
 
     if required_app_groups.is_some() {
         if args.pem_files.is_none() && !args.apple_id {
@@ -115,6 +129,7 @@ pub async fn execute(args: SignArgs) -> Result<()> {
         required_app_groups,
         strict_device_udid,
         exact_app_groups: args.exact_app_groups,
+        register_app_groups,
         ..Default::default()
     };
 
