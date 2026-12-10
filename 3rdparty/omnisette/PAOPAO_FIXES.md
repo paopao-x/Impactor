@@ -105,7 +105,7 @@ parsing process output.
 
 - Upstream loader: dadoum/android-loader, bigger_pages baseline
   `dfa86501afca7caa23d5ce15322ac7260d857485`.
-- Fixed fork: xweiba/android-loader at
+- Fixed fork: paopao-x/android-loader at
   `de8b13d2ff42419c463a7d54035ff20d5898b7d3` (pinned in Cargo.toml/lock).
   Merges host-page permissions and applies a consistent ELF load bias without
   creating writable executable pages. See the fork's FORK.md and four tests.
