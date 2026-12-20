@@ -6,17 +6,117 @@ use aes::cipher::BlockModeDecrypt;
 use cbc::cipher::{KeyIvInit, block_padding::Pkcs7};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Response;
+use reqwest::header::HeaderMap;
 use sha2::Sha256;
 use srp::ClientVerifier;
+use std::time::Duration;
 
+use super::{Account, GSA_ENDPOINT};
 use crate::Error;
+use crate::auth::anisette_data::AnisetteData;
+
+const GSA_RETRY_DELAYS_MS: [u64; 6] = [400, 800, 1600, 3200, 4800, 6400];
+
+fn is_transient_gsa_status(status: u16) -> bool {
+    matches!(status, 502 | 503 | 504)
+}
+
+fn log_http_status(status: reqwest::StatusCode) {
+    eprintln!("PAOPAO_HTTP_STATUS={:03}", status.as_u16());
+}
+
+impl Account {
+    /// GrandSlam edge nodes intermittently return 502/503/504 before reading
+    /// credentials. Retry transient failures with bounded backoff, rebuilding
+    /// the plist/headers from the current anisette data on every attempt.
+    pub(crate) async fn post_gsa_with_retry<F>(&self, build: F) -> Result<plist::Dictionary, Error>
+    where
+        F: FnMut(&AnisetteData) -> Result<(HeaderMap, Vec<u8>), Error>,
+    {
+        self.post_gsa_with_retry_to(GSA_ENDPOINT, &GSA_RETRY_DELAYS_MS, build)
+            .await
+    }
+
+    pub(crate) async fn send_gsa_with_retry<F>(&self, build: F) -> Result<Response, Error>
+    where
+        F: FnMut(&reqwest::Client, &AnisetteData) -> Result<reqwest::RequestBuilder, Error>,
+    {
+        self.send_request_with_retry_to(&GSA_RETRY_DELAYS_MS, build)
+            .await
+    }
+
+    async fn post_gsa_with_retry_to<F>(
+        &self,
+        url: &str,
+        delays: &[u64],
+        mut build: F,
+    ) -> Result<plist::Dictionary, Error>
+    where
+        F: FnMut(&AnisetteData) -> Result<(HeaderMap, Vec<u8>), Error>,
+    {
+        let response = self
+            .send_request_with_retry_to(delays, |client, anisette| {
+                let (headers, body) = build(anisette)?;
+                Ok(client.post(url).headers(headers).body(body))
+            })
+            .await?;
+        parse_response(Ok(response)).await
+    }
+
+    async fn send_request_with_retry_to<F>(
+        &self,
+        delays: &[u64],
+        mut build: F,
+    ) -> Result<Response, Error>
+    where
+        F: FnMut(&reqwest::Client, &AnisetteData) -> Result<reqwest::RequestBuilder, Error>,
+    {
+        let max_attempts = delays.len() + 1;
+        for attempt in 0..max_attempts {
+            let anisette = self.get_anisette().await;
+            let request = build(&self.client, &anisette)?;
+
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error)
+                    if attempt + 1 < max_attempts && (error.is_connect() || error.is_timeout()) =>
+                {
+                    let delay = delays[attempt];
+                    log::warn!(
+                        "GrandSlam request failed to connect; retrying in {delay} ms (attempt {}/{max_attempts})",
+                        attempt + 2,
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+
+            let status = response.status();
+            if is_transient_gsa_status(status.as_u16()) && attempt + 1 < max_attempts {
+                let delay = delays[attempt];
+                log::warn!(
+                    "GrandSlam request returned HTTP {}; retrying in {delay} ms (attempt {}/{max_attempts})",
+                    status.as_u16(),
+                    attempt + 2,
+                );
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                continue;
+            }
+
+            return Ok(response);
+        }
+
+        Err(Error::Parse)
+    }
+}
 
 pub async fn parse_response(
     res: Result<Response, reqwest::Error>,
 ) -> Result<plist::Dictionary, Error> {
     let res = res?;
     let status = res.status();
-    eprintln!("PAOPAO_HTTP_STATUS={:03}", status.as_u16());
+    log_http_status(status);
     // Preserve upstream's HTTP failure handling before parsing a body, while
     // keeping the fork's byte-based binary/XML plist parser on success.
     if !status.is_success() {
@@ -60,6 +160,13 @@ fn parse_response_bytes(body: &[u8]) -> Result<plist::Dictionary, Error> {
 #[cfg(test)]
 mod response_tests {
     use super::{check_error, parse_response, parse_response_bytes, response_format};
+    use crate::AnisetteConfiguration;
+    use crate::auth::Account;
+    use crate::auth::anisette_data::AnisetteData;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
 
     #[tokio::test]
     async fn http_failure_is_reported_before_decoding_response_body() {
@@ -129,6 +236,108 @@ mod response_tests {
         assert!(parse_response_bytes(&body).is_err());
         assert_eq!(response_format(b"not a plist"), "other");
         assert!(check_error(&plist::Dictionary::new()).is_err());
+    }
+
+    fn test_account() -> Account {
+        Account::new_with_anisette(AnisetteData {
+            base_headers: HashMap::new(),
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::default(),
+        })
+        .unwrap()
+    }
+
+    async fn scripted_gsa_server(
+        statuses: &'static [u16],
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (envelope, _) = response_envelope();
+        let mut ok_body = Vec::new();
+        plist::to_writer_xml(&mut ok_body, &envelope).unwrap();
+        let body = Arc::new(ok_body);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = accepted.clone();
+        let server = tokio::spawn(async move {
+            for status in statuses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                accepted_by_server.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                let body = if *status == 200 {
+                    body.as_slice()
+                } else {
+                    b"not plist".as_slice()
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        });
+        (format!("http://{address}/"), accepted, server)
+    }
+
+    #[tokio::test]
+    async fn retries_transient_gsa_errors_and_returns_parsed_response() {
+        let (url, accepted, server) = scripted_gsa_server(&[503, 502, 503, 200]).await;
+        let account = test_account();
+        let result = account
+            .post_gsa_with_retry_to(&url, &[0, 0, 0], |_| {
+                Ok((reqwest::header::HeaderMap::new(), b"probe".to_vec()))
+            })
+            .await;
+        assert!(result.is_ok());
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_non_transient_gsa_errors() {
+        let (url, accepted, server) = scripted_gsa_server(&[401]).await;
+        let account = test_account();
+        let result = account
+            .post_gsa_with_retry_to(&url, &[0, 0], |_| {
+                Ok((reqwest::header::HeaderMap::new(), b"probe".to_vec()))
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::GeneralHttpError { status: 401, .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stops_after_bounded_gsa_retry_attempts() {
+        let (url, accepted, server) = scripted_gsa_server(&[503, 503, 503]).await;
+        let account = test_account();
+        let result = account
+            .post_gsa_with_retry_to(&url, &[0, 0], |_| {
+                Ok((reqwest::header::HeaderMap::new(), b"probe".to_vec()))
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::GeneralHttpError { status: 503, .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
     }
 }
 

@@ -14,6 +14,27 @@ using the fixed binary. The regression test verifies the required `X-Apple-I-MD*
 headers are present and CPD-only fields stay out of HTTP headers. No anisette
 tokens, credentials, or response bodies are logged.
 
+## GrandSlam 503 retry and client-info normalization (2026-12-20)
+
+Remote V3 servers may return `X-Mme-Client-Info` with the plain `<macOS;...>`
+OS label. Apple's GrandSlam edge rejects that label with HTTP 503 before reading
+credentials; the accepted spelling is `<Mac OS X;...>` with the
+`com.apple.AuthKit/1 (com.apple.akd/1.0)` application component. The provider
+and `AnisetteData` normalize this label before sending.
+
+Apple's edge also returns transient HTTP 502/503/504 responses for otherwise
+valid requests. GrandSlam init, complete, app-token, and 2FA requests now retry
+these statuses with bounded exponential backoff (seven attempts) while
+rebuilding each request's headers and CPD from current anisette data.
+Intermediate retry statuses are logged only as warnings so the final outcome
+still determines the user-facing error. 2FA verification is retried only for
+transient edge statuses; non-5xx failures keep their existing meaning.
+
+Validation: `plumesign account login` against a nonexistent account reached
+Apple HTTP 200 across eight live probes; three probes hit an intermittent 503
+and recovered through retries. No credentials, tokens, or response bodies are
+logged.
+
 ## Explicit device-authentication source (2026-10-29)
 
 `PLUME_ANISETTE_PROVIDER=auto|local|remote` selects the source before any account

@@ -6,12 +6,11 @@ use srp::groups::G2048;
 
 use crate::Error;
 
-use crate::auth::account::{check_error, parse_response};
+use crate::auth::account::check_error;
 use crate::auth::anisette_data::AnisetteData;
 use crate::auth::{
-    Account, ChallengeRequest, ChallengeRequestBody, GSA_ENDPOINT, InitRequest, InitRequestBody,
-    LoginState, RequestHeader, TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod,
-    TwoFactorRequest,
+    Account, ChallengeRequest, ChallengeRequestBody, InitRequest, InitRequestBody, LoginState,
+    RequestHeader, TrustedPhoneNumber, TwoFactorAction, TwoFactorMethod, TwoFactorRequest,
 };
 
 #[macro_export]
@@ -191,39 +190,29 @@ impl Account {
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
-        let anisette = self.get_anisette().await;
-
-        let mut gsa_headers = anisette.gsa_headers()?;
-
         let header = RequestHeader {
             version: "1.0.1".to_string(),
         };
-        let init_body = InitRequestBody {
-            a_pub: plist::Value::Data(a_pub),
-            cpd: anisette.to_plist(true, false, false),
-            operation: "init".to_string(),
-            ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
-            username: username_for_spd.clone(),
-        };
-
-        let init_packet = InitRequest {
-            header: header.clone(),
-            request: init_body,
-        };
-
-        let mut buffer = Vec::new();
-        plist::to_writer_xml(&mut buffer, &init_packet)?;
 
         eprintln!("PAOPAO_LOGIN_STAGE=srp_init_request");
         let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
-            .body(buffer)
-            .send()
-            .await;
-
-        let res = parse_response(res).await?;
+            .post_gsa_with_retry(|anisette| {
+                let init_body = InitRequestBody {
+                    a_pub: plist::Value::Data(a_pub.clone()),
+                    cpd: anisette.to_plist(true, false, false),
+                    operation: "init".to_string(),
+                    ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
+                    username: username_for_spd.clone(),
+                };
+                let init_packet = InitRequest {
+                    header: header.clone(),
+                    request: init_body,
+                };
+                let mut buffer = Vec::new();
+                plist::to_writer_xml(&mut buffer, &init_packet)?;
+                Ok((anisette.gsa_headers()?, buffer))
+            })
+            .await?;
         check_error(&res)?;
 
         let protocol = match res.get("sp") {
@@ -260,34 +249,27 @@ impl Account {
             .process_reply(&a, username_for_spd.as_bytes(), &password_buf, salt, b_pub)
             .unwrap();
 
-        let challenge_body = ChallengeRequestBody {
-            m: plist::Value::Data(verifier.proof().to_vec()),
-            c: c.to_string(),
-            cpd: anisette.to_plist(true, false, false),
-            operation: "complete".to_string(),
-            username: username_for_spd.clone(),
-        };
-
-        let challenge_packet = ChallengeRequest {
-            header,
-            request: challenge_body,
-        };
-
-        let mut buffer = Vec::new();
-        plist::to_writer_xml(&mut buffer, &challenge_packet)?;
-
-        gsa_headers.insert("Connection", HeaderValue::from_static("close"));
-
         eprintln!("PAOPAO_LOGIN_STAGE=srp_complete_request");
         let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers)
-            .body(buffer)
-            .send()
-            .await;
-
-        let res = parse_response(res).await?;
+            .post_gsa_with_retry(|anisette| {
+                let challenge_body = ChallengeRequestBody {
+                    m: plist::Value::Data(verifier.proof().to_vec()),
+                    c: c.to_string(),
+                    cpd: anisette.to_plist(true, false, false),
+                    operation: "complete".to_string(),
+                    username: username_for_spd.clone(),
+                };
+                let challenge_packet = ChallengeRequest {
+                    header: header.clone(),
+                    request: challenge_body,
+                };
+                let mut buffer = Vec::new();
+                plist::to_writer_xml(&mut buffer, &challenge_packet)?;
+                let mut headers = anisette.gsa_headers()?;
+                headers.insert("Connection", HeaderValue::from_static("close"));
+                Ok((headers, buffer))
+            })
+            .await?;
         eprintln!("PAOPAO_LOGIN_STAGE=srp_complete_response");
         check_error(&res)?;
         eprintln!("PAOPAO_LOGIN_STAGE=srp_complete_ok");

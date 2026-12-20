@@ -82,6 +82,11 @@ struct AnisetteClientInfo {
     user_agent: String,
 }
 
+fn sanitize_client_info(value: &str) -> String {
+    // Apple's GrandSlam edge rejects the plain `macOS;` OS label with HTTP 503.
+    value.replace("<macOS;", "<Mac OS X;")
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct AnisetteState {
     #[serde(
@@ -196,7 +201,13 @@ impl AnisetteClient {
             .await?
             .json::<AnisetteClientInfo>()
             .await?;
-        Ok(AnisetteClient { client_info, url })
+        Ok(AnisetteClient {
+            client_info: AnisetteClientInfo {
+                client_info: sanitize_client_info(&client_info.client_info),
+                user_agent: client_info.user_agent,
+            },
+            url,
+        })
     }
 
     fn build_apple_request(
@@ -549,5 +560,19 @@ mod tests {
             .await?;
         assert!(!headers.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn client_info_uses_accepted_macos_label() {
+        assert_eq!(
+            super::sanitize_client_info(
+                "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+            ),
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+        assert_eq!(
+            super::sanitize_client_info("<Mac15,7> <Mac OS X;27.0;26A5378j> <Akd/1>"),
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <Akd/1>"
+        );
     }
 }

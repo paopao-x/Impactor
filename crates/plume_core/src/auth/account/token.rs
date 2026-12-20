@@ -8,10 +8,8 @@ use hmac::{Hmac, Mac};
 use crate::Error;
 use sha2::Sha256;
 
-use crate::auth::account::{check_error, parse_response};
-use crate::auth::{
-    Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, GSA_ENDPOINT, RequestHeader,
-};
+use crate::auth::account::check_error;
+use crate::auth::{Account, AppToken, AuthTokenRequest, AuthTokenRequestBody, RequestHeader};
 
 impl Account {
     pub async fn get_app_token(&self, app_name: &str) -> Result<AppToken, Error> {
@@ -19,46 +17,36 @@ impl Account {
         let dsid = spd.get("adsid").unwrap().as_string().unwrap();
         let auth_token = spd.get("GsIdmsToken").unwrap().as_string().unwrap();
 
-        let valid_anisette = self.get_anisette().await;
-
         let sk = spd.get("sk").unwrap().as_data().unwrap();
         let c = spd.get("c").unwrap().as_data().unwrap();
 
         let checksum = Self::create_checksum(&sk.to_vec(), dsid, app_name);
 
-        let gsa_headers = valid_anisette.gsa_headers()?;
-
         let header = RequestHeader {
             version: "1.0.1".to_string(),
         };
-        let body = AuthTokenRequestBody {
-            cpd: valid_anisette.to_plist(true, false, false),
-            app: vec![app_name.to_string()],
-            c: plist::Value::Data(c.to_vec()),
-            operation: "apptokens".to_owned(),
-            t: auth_token.to_string(),
-            u: dsid.to_string(),
-            checksum: plist::Value::Data(checksum),
-        };
-
-        let packet = AuthTokenRequest {
-            header: header.clone(),
-            request: body,
-        };
-
-        let mut buffer = Vec::new();
-        plist::to_writer_xml(&mut buffer, &packet)?;
-        let buffer = String::from_utf8(buffer).unwrap();
 
         eprintln!("PAOPAO_LOGIN_STAGE=app_token_request");
         let res = self
-            .client
-            .post(GSA_ENDPOINT)
-            .headers(gsa_headers.clone())
-            .body(buffer)
-            .send()
-            .await;
-        let res = parse_response(res).await?;
+            .post_gsa_with_retry(|anisette| {
+                let body = AuthTokenRequestBody {
+                    cpd: anisette.to_plist(true, false, false),
+                    app: vec![app_name.to_string()],
+                    c: plist::Value::Data(c.to_vec()),
+                    operation: "apptokens".to_owned(),
+                    t: auth_token.to_string(),
+                    u: dsid.to_string(),
+                    checksum: plist::Value::Data(checksum.clone()),
+                };
+                let packet = AuthTokenRequest {
+                    header: header.clone(),
+                    request: body,
+                };
+                let mut buffer = Vec::new();
+                plist::to_writer_xml(&mut buffer, &packet)?;
+                Ok((anisette.gsa_headers()?, buffer))
+            })
+            .await?;
         eprintln!("PAOPAO_LOGIN_STAGE=app_token_response");
         let err_check = check_error(&res);
         if err_check.is_err() {

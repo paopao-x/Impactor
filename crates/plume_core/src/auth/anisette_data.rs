@@ -83,17 +83,10 @@ impl AnisetteData {
         if client_info && let Some(value) = old_client_info {
             // Local providers may omit client-info after upstream #303. That
             // must not suppress the independent application/CPD fields below.
-            let client_info = match value
-                .split('<')
-                .nth(3)
-                .and_then(|part| part.split('>').next())
-            {
-                Some(component) => {
-                    value.replace(component, "com.apple.AuthKit/1 (com.apple.akd/1.0)")
-                }
-                None => value,
-            };
-            headers.insert("X-Mme-Client-Info".to_owned(), client_info.to_owned());
+            headers.insert(
+                "X-Mme-Client-Info".to_owned(),
+                normalize_client_info(&value),
+            );
         }
 
         if app_info {
@@ -139,6 +132,20 @@ impl AnisetteData {
     }
 }
 
+fn normalize_client_info(value: &str) -> String {
+    // Apple's GrandSlam edge rejects the plain `macOS;` OS label with HTTP 503
+    // and requires the AuthKit/akd application component.
+    let value = value.replace("<macOS;", "<Mac OS X;");
+    match value
+        .split('<')
+        .nth(3)
+        .and_then(|part| part.split('>').next())
+    {
+        Some(component) => value.replace(component, "com.apple.AuthKit/1 (com.apple.akd/1.0)"),
+        None => value,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,14 +182,28 @@ mod tests {
         };
         assert_eq!(
             data.get_header("x-mme-client-info").unwrap(),
-            "<Mac> <macOS;26> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+            "<Mac> <Mac OS X;26> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
         );
         assert_eq!(
             data.gsa_headers()
                 .unwrap()
                 .get("X-MMe-Client-Info")
                 .unwrap(),
-            "<Mac> <macOS;26> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+            "<Mac> <Mac OS X;26> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+    }
+
+    #[test]
+    fn client_info_normalizes_macos_label_and_authkit_component() {
+        assert_eq!(
+            normalize_client_info(
+                "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+            ),
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+        assert_eq!(
+            normalize_client_info("<Mac15,7> <macOS;27.0;26A5378j> <com.apple.dt.Xcode/1>"),
+            "<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
         );
     }
 
