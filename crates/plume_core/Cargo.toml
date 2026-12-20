@@ -58,3 +58,6 @@ reqwest = { version = "0.13", features = [
 [features]
 default = []
 tweaks = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }

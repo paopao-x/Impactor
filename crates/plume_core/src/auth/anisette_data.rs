@@ -15,21 +15,23 @@ pub struct AnisetteData {
 
 impl AnisetteData {
     /// Shared GrandSlam headers for password authentication and app-token
-    /// exchange. Local providers may omit client-info after upstream #303.
+    /// exchange. Apple validates the anisette fields both in the `cpd` plist and
+    /// on the HTTP request; sending them only in `cpd` is rejected with HTTP 503.
+    /// Local providers may omit client-info after upstream #303.
     pub(crate) fn gsa_headers(&self) -> Result<HeaderMap, Error> {
         let mut headers = HeaderMap::new();
+        for (key, value) in self.generate_headers(false, true, false) {
+            let name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                .map_err(|_| Error::Parse)?;
+            let value = HeaderValue::from_str(&value).map_err(|_| Error::Parse)?;
+            headers.insert(name, value);
+        }
         headers.insert("Content-Type", HeaderValue::from_static("text/x-xml-plist"));
         headers.insert("Accept", HeaderValue::from_static("*/*"));
         headers.insert(
             "User-Agent",
             HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
         );
-        if let Ok(client_info) = self.get_header("x-mme-client-info") {
-            headers.insert(
-                "X-MMe-Client-Info",
-                HeaderValue::from_str(&client_info).map_err(|_| Error::Parse)?,
-            );
-        }
         Ok(headers)
     }
 
@@ -181,6 +183,45 @@ mod tests {
                 .get("X-MMe-Client-Info")
                 .unwrap(),
             "<Mac> <macOS;26> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        );
+    }
+
+    #[test]
+    fn gsa_headers_include_anisette_fields_and_keep_cpd_fields_out_of_headers() {
+        let data = AnisetteData {
+            base_headers: HashMap::from([
+                (
+                    "X-Mme-Client-Info".into(),
+                    "<Mac> <macOS;26> <Provider/1>".into(),
+                ),
+                ("X-Apple-I-MD".into(), "one-time-token".into()),
+                ("X-Apple-I-MD-M".into(), "machine-id".into()),
+                ("X-Apple-I-MD-LU".into(), "local-user-id".into()),
+                ("X-Apple-I-MD-RINFO".into(), "17106176".into()),
+                (
+                    "X-Apple-I-Client-Time".into(),
+                    "2026-12-20T09:00:00Z".into(),
+                ),
+                ("X-Apple-I-TimeZone".into(), "UTC".into()),
+                ("X-Apple-Locale".into(), "en_US".into()),
+                ("X-Mme-Device-Id".into(), "device-id".into()),
+            ]),
+            generated_at: SystemTime::now(),
+            config: AnisetteConfiguration::default(),
+        };
+        let headers = data.gsa_headers().unwrap();
+        assert_eq!(headers.get("X-Apple-I-MD").unwrap(), "one-time-token");
+        assert_eq!(headers.get("X-Apple-I-MD-M").unwrap(), "machine-id");
+        assert_eq!(headers.get("X-Apple-I-MD-LU").unwrap(), "local-user-id");
+        assert_eq!(headers.get("X-Apple-I-MD-RINFO").unwrap(), "17106176");
+        assert_eq!(headers.get("X-Mme-Device-Id").unwrap(), "device-id");
+        assert_eq!(headers.get("X-Apple-I-TimeZone").unwrap(), "UTC");
+        assert_eq!(headers.get("X-Apple-Locale").unwrap(), "en_US");
+        assert!(!headers.contains_key("bootstrap"));
+        assert!(!headers.contains_key("loc"));
+        assert_eq!(
+            headers.get("User-Agent").unwrap(),
+            "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
         );
     }
 }

@@ -1,5 +1,19 @@
 # PaoPao Impactor fork fixes
 
+## GrandSlam anisette HTTP headers (2026-12-20)
+
+Apple's GrandSlam SRP initialization now rejects requests with HTTP 503 when
+anisette values are present only in the `cpd` plist. `AnisetteData::gsa_headers`
+now also sends the generated anisette headers on the HTTP request, without
+adding CPD-only fields. This covers both account login and app-token exchange
+through the shared helper.
+
+A live Linux probe against Apple GSA through remote anisette V3 returned
+HTTP 503 with the old binary and HTTP 200 with a normal Apple SRP account error
+using the fixed binary. The regression test verifies the required `X-Apple-I-MD*`
+headers are present and CPD-only fields stay out of HTTP headers. No anisette
+tokens, credentials, or response bodies are logged.
+
 ## Explicit device-authentication source (2026-10-29)
 
 `PLUME_ANISETTE_PROVIDER=auto|local|remote` selects the source before any account
