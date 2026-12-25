@@ -91,3 +91,10 @@ pub fn client() -> Result<reqwest::Client, Error> {
 
     Ok(client)
 }
+
+impl Error {
+    /// Apple no longer takes the developer token of a saved login.
+    pub fn is_session_expired(&self) -> bool {
+        matches!(self, Error::DeveloperApi { result_code: 1100, .. })
+    }
+}

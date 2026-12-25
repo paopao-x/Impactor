@@ -56,7 +56,7 @@ impl AccountStore {
                 tokio::fs::create_dir_all(parent).await?;
             }
 
-            tokio::fs::write(path, serde_json::to_string_pretty(self)?).await?;
+            write_private(path, &serde_json::to_string_pretty(self)?)?;
         }
         Ok(())
     }
@@ -67,7 +67,7 @@ impl AccountStore {
                 std::fs::create_dir_all(parent)?;
             }
 
-            std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+            write_private(path, &serde_json::to_string_pretty(self)?)?;
         }
         Ok(())
     }
@@ -154,23 +154,18 @@ impl AccountStore {
         email: String,
         account: plume_core::auth::Account,
     ) -> Result<(), Error> {
-        let first_name = account.get_name().0;
-        let s = plume_core::developer::DeveloperSession::using_account(account).await?;
-        let teams_response = s.qh_list_teams().await?;
-        let adsid = s.adsid().clone();
-        let xcode_gs_token = s.xcode_gs_token().clone();
-
-        let team_id = if teams_response.teams.is_empty() {
-            "".to_string()
-        } else {
-            teams_response.teams[0].team_id.clone()
-        };
-
-        let account = GsaAccount::new(email, first_name, adsid, xcode_gs_token, team_id);
+        let account = crate::account_from_session(email, account).await?;
 
         self.accounts_add(account).await?;
 
         Ok(())
+    }
+
+    /// Keep the renewed developer token of [email].
+    pub async fn update_account_token(&mut self, email: &str, token: String) -> Result<(), Error> {
+        let account = self.accounts.get_mut(email).ok_or(Error::Parse)?;
+        account.set_xcode_gs_token(token);
+        self.save().await
     }
 
     pub async fn update_account_team(&mut self, email: &str, team_id: String) -> Result<(), Error> {
@@ -223,5 +218,55 @@ impl AccountStore {
     pub fn remove_refresh_device_sync(&mut self, udid: &str) -> Result<(), Error> {
         self.refreshes.remove(udid);
         self.save_sync()
+    }
+}
+
+/// The file holds Apple credentials: whole or not at all, and only readable by
+/// its owner.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let new = path.with_extension(format!("json.new-{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&new)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&new, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_old_file_loads_and_a_renewed_token_is_kept_privately() {
+        let dir = std::env::temp_dir().join(format!("plume-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.json");
+        std::fs::write(
+            &path,
+            r#"{"selected_account":"a@example.test","accounts":{"a@example.test":{"email":"a@example.test","first_name":"A","adsid":"1","xcode_gs_token":"old","team_id":"T"}}}"#,
+        )
+        .unwrap();
+        let mut store = AccountStore::load(&Some(path.clone())).await.unwrap();
+        assert!(store.selected_account().unwrap().grant().is_none());
+        store
+            .update_account_token("a@example.test", "new".into())
+            .await
+            .unwrap();
+        let again = AccountStore::load(&Some(path.clone())).await.unwrap();
+        assert_eq!(again.selected_account().unwrap().xcode_gs_token(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

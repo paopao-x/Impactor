@@ -117,7 +117,7 @@ fn get_settings_path() -> PathBuf {
 
 pub async fn get_authenticated_account() -> Result<DeveloperSession> {
     let settings_path = get_settings_path();
-    let settings = AccountStore::load(&Some(settings_path.clone())).await?;
+    let mut settings = AccountStore::load(&Some(settings_path.clone())).await?;
 
     let gsa_account = settings
         .selected_account()
@@ -135,11 +135,33 @@ pub async fn get_authenticated_account() -> Result<DeveloperSession> {
     let session = DeveloperSession::new(
         gsa_account.adsid().clone(),
         gsa_account.xcode_gs_token().clone(),
-        anisette_config,
+        anisette_config.clone(),
     )
-    .await?;
+    .await;
 
-    Ok(session)
+    match (session, gsa_account.grant()) {
+        (Err(error), Some(grant)) if error.is_session_expired() => {
+            log::info!("Developer session expired, renewing it from the saved login...");
+            let renewed = grant
+                .developer_token(gsa_account.adsid(), anisette_config.clone())
+                .await;
+            // The saved login is over too: the first answer says what to do.
+            // Anything else (offline, Apple busy) says nothing about the login.
+            if let Err(PlumeError::AuthSrpWithMessage(code, _)) = &renewed {
+                log::warn!("Apple did not renew the saved login ({code})");
+                return Err(error.into());
+            }
+            let token = renewed?;
+            let session =
+                DeveloperSession::new(gsa_account.adsid().clone(), token.clone(), anisette_config)
+                    .await?;
+            settings
+                .update_account_token(gsa_account.email(), token)
+                .await?;
+            Ok(session)
+        }
+        (session, _) => Ok(session?),
+    }
 }
 
 async fn login(args: LoginArgs) -> Result<()> {

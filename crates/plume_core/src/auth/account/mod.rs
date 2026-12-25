@@ -1,7 +1,9 @@
+mod grant;
 mod login;
 mod token;
 mod two_factor_auth;
 
+pub use grant::LoginGrant;
 use aes::cipher::BlockModeDecrypt;
 use cbc::cipher::{KeyIvInit, block_padding::Pkcs7};
 use hmac::{Hmac, KeyInit, Mac};

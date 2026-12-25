@@ -1,5 +1,19 @@
 # PaoPao Impactor fork fixes
 
+## Renewing the developer session without the password (2026-12-25)
+
+`accounts.json` used to keep only the `com.apple.gs.xcode.auth` token. Apple ends
+it after hours to days (Developer API error 1100), so scheduled renewals failed
+until the user typed the password again. A login now also keeps what the app
+token request needs (`GsIdmsToken`, `sk`, `c`). On error 1100 plumesign asks
+GrandSlam for a new token, saves it and goes on. When Apple refuses that too,
+the original 1100 is reported; network failures are reported as such. Accounts
+saved by older versions have no such data and need one more login.
+
+These values are credentials: `accounts.json` is now written atomically with
+mode 0600, and neither values nor Apple's text are logged. Unit tests cover the
+saved form and the store; a real renewal needs a new user login first.
+
 ## GrandSlam anisette HTTP headers (2026-12-20)
 
 Apple's GrandSlam SRP initialization now rejects requests with HTTP 503 when
