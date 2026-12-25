@@ -13,7 +13,7 @@ use crate::auth::anisette_data::AnisetteData;
 /// What a finished login leaves behind for asking Apple for a new app token
 /// later, without the password: the developer token itself lasts only hours to
 /// days. A credential: keep it where the token is kept, never log it.
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LoginGrant {
     token: String,
     session_key: String,
