@@ -87,3 +87,32 @@ pub async fn account_from_session(
     )
     .with_grant(grant))
 }
+
+/// Opens the saved developer session. When Apple has ended its token, asks for
+/// a new one with the saved login; the caller keeps the returned token.
+pub async fn open_session(
+    account: &GsaAccount,
+    config: plume_core::AnisetteConfiguration,
+) -> Result<(plume_core::developer::DeveloperSession, Option<String>), plume_core::Error> {
+    use plume_core::{Error, developer::DeveloperSession};
+
+    let open = |token: String| DeveloperSession::new(account.adsid.clone(), token, config.clone());
+    let ended = match open(account.xcode_gs_token.clone()).await {
+        Ok(session) => return Ok((session, None)),
+        Err(error) => error,
+    };
+    let Some(grant) = account
+        .grant
+        .as_ref()
+        .filter(|_| ended.is_session_expired())
+    else {
+        return Err(ended);
+    };
+    match grant.developer_token(&account.adsid, config.clone()).await {
+        Ok(token) => Ok((open(token.clone()).await?, Some(token))),
+        // The saved login is over too: the first answer says what to do.
+        // Anything else (offline, Apple busy) says nothing about the login.
+        Err(Error::AuthSrpWithMessage(..)) => Err(ended),
+        Err(error) => Err(error),
+    }
+}
